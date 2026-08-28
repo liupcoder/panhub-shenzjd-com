@@ -1,0 +1,8 @@
+{
+  "_comment": "真实频道清单已于 2026-08-24 迁移至 Turso channel_config 表（AES-256-GCM 加密存储），由 ChannelConfigService 拉取解密、经 /api/channels 下发。修改频道请运行 scripts/sync-channels.mjs（先配好 CHANNEL_KEY）。此处仅保留运行参数模板。",
+  "priorityChannels": [],
+  "defaultChannels": [],
+  "defaultConcurrency": 4,
+  "pluginTimeoutMs": 5000,
+  "cacheTtlMinutes": 30
+}

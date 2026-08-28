@@ -1,0 +1,112 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+PanHub is a Nuxt 4 web application that aggregates search results from Telegram channels and external plugin sites to find cloud storage resources (Aliyun, Quark, Baidu, 115, Xunlei, etc.). It supports priority-based batch processing, unified LRU caching with namespaces, SQLite hot search persistence (with memory fallback), and deploys to Cloudflare Workers (default), Vercel, or Docker.
+
+## Package Manager
+
+`npm` (lockfile: `package-lock.json`). Always use `npm install`.
+
+## Development Commands
+
+```bash
+npm dev                  # Start dev server
+npm build                # Production build
+npm preview              # Preview production build
+npm test                 # Run all unit tests (Vitest)
+npm test:watch           # Tests in watch mode
+npm test:coverage        # Coverage reports (V8)
+npm test:api             # API integration tests
+vitest run test/unit/memoryCache.test.ts   # Run a single test file
+vitest run -t "test name pattern"          # Run tests matching a name
+npm deploy:cf            # Deploy to Cloudflare Workers
+```
+
+## Architecture
+
+### Search Flow (Two-Tier)
+
+1. **Client** (`composables/useSearch.ts`): Manages search state, batching, pause/continue, fast/deep phases. Calls `/api/search` and `/api/search.post`.
+2. **Server** (`server/core/services/searchService.ts`): Orchestrates concurrent searches across TG channels and plugins with priority batching, caching, timeout control, and plugin health checking.
+
+**Fast Search**: First batch of priority TG channels + plugins returns immediately.  
+**Deep Search**: Remaining channels/plugins continue loading in batches.
+
+### Server Core (`server/core/`)
+
+- **`services/searchService.ts`**: Main orchestrator. Uses `p-limit` for concurrency, `UnifiedCache` for caching, `PluginHealthChecker` to skip unhealthy plugins.
+- **`services/tg.ts`**: Telegram channel post fetching with Cheerio HTML parsing.
+- **`services/hotSearchService.ts`** + **`hotSearchStore.ts`** / **`sqliteHotSearchStore.ts`** / **`memoryHotSearchStore.ts`**: Hot search persistence with adapter pattern — SQLite (Docker/local) or memory (serverless).
+- **`services/doubanHotService.ts`**: Douban hot list fetching.
+- **`cache/unifiedCache.ts`**: Namespaced cache wrapper around `MemoryCache`. Namespaces: `TG_SEARCH`, `PLUGIN_SEARCH`, `HOT_SEARCH`. Cache keys: `tg:${keyword}:${channels}`, `plugin:${keyword}:${plugins}`.
+- **`cache/memoryCache.ts`**: LRU cache with TTL expiration and memory monitoring.
+- **`plugins/manager.ts`**: Plugin registry (`BaseAsyncPlugin` base class, global registry pattern via `registerGlobalPlugin()`). Each plugin implements `AsyncSearchPlugin` interface with `name()`, `priority()`, `search()` methods.
+- **`plugins/*.ts`**: ~20 search plugins (pansearch, qupansou, panta, etc.).
+- **`plugins/pluginHealth.ts`**: Circuit breaker pattern — tracks plugin failure rates, auto-skips unhealthy plugins for 5 minutes.
+- **`utils/fetch.ts`**: Network wrapper with retry/timeout (via `fetchWithRetry`). **`utils/searchKeyword.ts`**: Builds keyword variants for deep search (CJK-aware splitting, noise filtering). **`utils/errors.ts`**: Error classification and `ErrorCollector`. **`utils/logger.ts`**: Logging.
+- **`types/models.ts`**: Core interfaces — `SearchResult`, `MergedLink`, `MergedLinks`, `SearchResponse`, `SearchRequest`.
+
+### Client-Side
+
+- **`app.vue`**: Single-page app with header, search box, results, hot searches, Douban section, settings drawer.
+- **`composables/useSearch.ts`**: Search state machine (loading → deepLoading → done), with pause/resume.
+- **`composables/useSettings.ts`**: User settings (enabled plugins, TG channels, concurrency, timeout).
+- **`utils/extractMergedFromResponse.ts`** + **`utils/mergeMergedByType.ts`**: Client-side result merging helpers.
+- **Components**: `SearchBox`, `ResultGroup`, `ResultHeader`, `HotSearchSection`, `DoubanHotSection`, `SettingsDrawer`.
+
+### Configuration (`config/`)
+
+- **`channels.json`**: 运行参数模板（concurrency, timeouts, cache TTL）。**真实频道清单已于 2026-08-24 迁出仓库**：AES-256-GCM 加密存入 Turso `channel_config` 表，由 `server/core/services/channelConfigService.ts` 拉取解密缓存。修改频道：配好 `CHANNEL_KEY` 后运行 `scripts/sync-channels.mjs`。
+- **`plugins.ts`**: Platform info (`PLATFORM_INFO` with colors/icons) used by the frontend to render source icons; `DEFAULT_USER_SETTINGS` (concurrency/timeout defaults). Plugin names are now owned by the backend `PluginManager` (frontend no longer holds a plugin list).
+- **`doubanHot.ts`**: Douban API configuration.
+- **`data/`**: SQLite database for hot search persistence (Docker/local only, not in git).
+
+### Authentication
+
+Search routes are protected by WeChat Official Account (公众号) login verification (`requireWxAuth`), plus bot UA / IP blacklist defense. See `docs/bot-defense-and-tuning.md`.
+
+## API Routes (`server/api/`)
+
+All routes use the `name.method.ts` convention (e.g., `search.get.ts`, `hot-searches.post.ts`).
+
+Key routes: `search.get.ts`/`search.post.ts`, `hot-searches.get.ts`/`hot-searches.post.ts`, `douban-hot.get.ts`, `img.get.ts` (image proxy), `health.get.ts`, `plugin-health.get.ts`.
+
+Route rules in `nuxt.config.ts` disable caching for all API routes (SWR 3600 only on `/**` catch-all).
+
+## Deployment
+
+- **Cloudflare Workers** (default): `wrangler.toml` with `nodejs_compat` flag. `npm deploy:cf` or `wrangler deploy`.
+- **Vercel**: Auto-detected via `VERCEL` env var. Sets `nitro.preset: "vercel"`.
+- **Docker**: `Dockerfile` uses `node:20-alpine`, builds with `NITRO_PRESET=node-server`. Data dir `/app/data` for SQLite hot search persistence. CI builds push to GHCR and Docker Hub.
+- **Nitro preset**: Auto-detected via `NITRO_PRESET` env var or platform detection. Defaults to `cloudflare-module`.
+
+## CI/CD (`.github/workflows/`)
+
+- **`docker-image.yml`**: Builds and pushes Docker image on push to main/dev. Publishes to GHCR and Docker Hub (if secrets configured).
+- **`sync-upstream.yml`**: Daily cron (03:00 UTC) merges from upstream `main` into fork's default branch.
+
+## Testing
+
+- Framework: Vitest with Node environment, globals enabled.
+- Config: `vitest.config.ts` — includes `test/unit/**/*.test.ts`, alias `#internal` → `.nuxt`.
+- Coverage: V8 provider, excludes `node_modules/`, `test/`, `*.d.ts`, config/index files.
+- Run `npm test` before committing changes to `server/core/`.
+
+## Conventions
+
+- Vue composables: `use` prefix (`useSearch`, `useSettings`).
+- Server routes: `name.get.ts` / `name.post.ts` under `server/api/`.
+- Unit tests: `test/unit/*.test.ts`.
+- Integration tests: `test/*.mjs`.
+- Code style: 2-space indent, semicolons, double quotes.
+- Commit messages: Conventional Commits (`feat:`, `fix:`, `refactor:`, `delete:`). Keep subjects short and imperative, one logical change per commit.
+
+## Environment Variables
+
+- `LOG_LEVEL`: Logging level (default: `info`).
+- `NITRO_PRESET`: Deployment preset (auto-detect if unset).
+- `PORT`: Server port (default: `4000`).
+- `VERCEL`: Auto-detected for Vercel deployment.
